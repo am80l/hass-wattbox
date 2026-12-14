@@ -6,9 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import aiohttp
-import httpx
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
+from httpx import ConnectError, HTTPStatusError, ReadTimeout
 from pywattbox.http_wattbox import HttpWattBox
 
 from custom_components import wattbox
@@ -54,7 +54,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         async def create(hass, host, *args):
             attempts.append(host)
             if host == "slow.invalid" and not recovered.is_set():
-                raise httpx.ReadTimeout("Device is starting")
+                raise ReadTimeout("Device is starting")
             return self.device
 
         self.factory.side_effect = create
@@ -93,7 +93,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tasks[0].cancelled())
 
     async def test_all_offline_retry_then_shutdown_cancels_waits(self):
-        self.factory.side_effect = httpx.ConnectError("Offline")
+        self.factory.side_effect = ConnectError("Offline")
         self.assertTrue(await wattbox.async_setup(self.hass, self.config))
         await wait_until(lambda: self.factory.await_count >= 4)
         self.assertEqual(self.hass.data[DOMAIN_DATA], {})
@@ -108,7 +108,7 @@ class StartupRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.factory.await_count, attempts)
 
     async def test_config_entry_failure_uses_ha_setup_retry(self):
-        self.factory.side_effect = httpx.ReadTimeout("Device is starting")
+        self.factory.side_effect = ReadTimeout("Device is starting")
         entry = SimpleNamespace(data=self.config[DOMAIN][0])
         with self.assertRaises(ConfigEntryNotReady):
             await wattbox.async_setup_entry(self.hass, entry)
@@ -183,6 +183,6 @@ class HttpStartupTests(unittest.IsolatedAsyncioTestCase):
             await self.fetch_initial(b"<html><body>Login</body></html>")
 
     async def test_initial_auth_failure_is_not_treated_as_success(self):
-        with self.assertRaises(httpx.HTTPStatusError) as raised:
+        with self.assertRaises(HTTPStatusError) as raised:
             await self.fetch_initial(b"Unauthorized", status=401)
         self.assertEqual(raised.exception.response.status_code, 401)
