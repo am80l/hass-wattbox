@@ -23,8 +23,20 @@ report success after a fresh status response confirms the requested state.
 Temporary read failures are retried within that window; commands are not resent.
 If confirmation times out, check the outlet before issuing another command.
 
-Regression tests run with `python -m unittest discover -s tests -v` using Home
-Assistant 2026.10.2 and pywattbox 0.9.0.
+## Total Energy compatibility
+
+Both YAML and UI setup use Home Assistant's integral sensor. WattBox passes
+`hass` on older releases and leaves device class inference to Core on releases
+that accept `device_class`. Total Energy finds the power sensor by its registered
+ID at setup, including after a rename. On first setup it follows Core's naming
+rules for devices such as `WattBox-HTTP`. It keeps its existing unique ID,
+trapezoidal method, two decimal places and five-minute maximum interval.
+If a Core constructor change raises a type error, WattBox logs the failure and
+still registers direct measurements.
+
+Run `python -m unittest discover -s tests -v` with pywattbox 0.9.0 and getmac.
+CI covers Core 2025.10.0 (Python 3.13 with `pycares<5`) and Core 2026.10.2,
+2026.11.2 and 2026.12.2 (Python 3.14).
 
 ## Configuration
 

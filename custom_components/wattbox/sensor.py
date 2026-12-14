@@ -1,21 +1,30 @@
 """Sensor platform for wattbox."""
 
+from __future__ import annotations
+
 import logging
+from collections.abc import Iterable
 from datetime import timedelta
+from inspect import signature
+from typing import Any
 
 from homeassistant.components.integration.sensor import IntegrationSensor
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME, CONF_RESOURCES, STATE_UNKNOWN, UnitOfTime
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import PlatformNotReady
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
+from homeassistant.util import slugify
 
 from .const import DOMAIN, DOMAIN_DATA, SENSOR_TYPES
 from .entity import WattBoxEntity
 
 _LOGGER = logging.getLogger(__name__)
+
+# Core 2025.10 needs hass, 2026.10 takes neither, and 2026.11 needs device_class.
+_INTEGRAL_PARAMETERS = signature(IntegrationSensor.__init__).parameters
 
 
 async def async_setup_entry(
@@ -24,46 +33,11 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up WattBox sensors from a config entry."""
-    try:
-        conf_name: str = entry.data[CONF_NAME]
-        clean_name = conf_name.replace(" ", "_").lower()
-        entities: list[WattBoxSensor | WattBoxIntegrationSensor] = []
-
-        # Get available resources from entry data or use all sensor types
-        resources = entry.data.get(CONF_RESOURCES, list(SENSOR_TYPES.keys()))
-
-        resource: str
-        for resource in resources:
-            if (sensor_type := resource.lower()) not in SENSOR_TYPES:
-                continue
-
-            try:
-                entities.append(WattBoxSensor(hass, conf_name, sensor_type))
-            except Exception as err:
-                _LOGGER.error("Failed to append WattBoxSensor: %s", err)
-                raise PlatformNotReady from err
-
-        # TODO: Add a setting for this, default to true?
-        # Add an IntegrationSensor, so end users don't have to manually configure it.
-        entities.append(
-            WattBoxIntegrationSensor(
-                hass=hass,
-                name=conf_name,
-                integration_method="trapezoidal",
-                sensor_name=f"{conf_name} Total Energy",
-                round_digits=2,
-                source_entity=f"sensor.{clean_name}_power",
-                unique_id=f"{clean_name}_total_energy",
-                unit_prefix="k",
-                unit_time=UnitOfTime.HOURS,
-                max_sub_interval=timedelta(minutes=5),
-            )
+    async_add_entities(
+        _build_sensors(
+            hass, entry.data[CONF_NAME], entry.data.get(CONF_RESOURCES, SENSOR_TYPES)
         )
-
-        async_add_entities(entities)
-    except Exception as err:
-        _LOGGER.error("Error setting up sensor platform: %s", err)
-        raise PlatformNotReady from err
+    )
 
 
 async def async_setup_platform(
@@ -72,44 +46,50 @@ async def async_setup_platform(
     async_add_entities: AddEntitiesCallback,
     discovery_info: DiscoveryInfoType,
 ) -> None:
-    """Setup sensor platform (legacy YAML support)."""
+    """Set up WattBox sensors from YAML discovery."""
+    async_add_entities(
+        _build_sensors(hass, discovery_info[CONF_NAME], discovery_info[CONF_RESOURCES])
+    )
+
+
+def _build_sensors(
+    hass: HomeAssistant, name: str, resources: Iterable[str]
+) -> list[WattBoxSensor | WattBoxIntegrationSensor]:
+    """Keep direct measurements available if Core changes the derived sensor API."""
+    entities: list[WattBoxSensor | WattBoxIntegrationSensor] = [
+        WattBoxSensor(hass, name, sensor_type)
+        for resource in resources
+        if (sensor_type := resource.lower()) in SENSOR_TYPES
+    ]
+    # Preserve the historical energy unique ID even when the power ID changed.
+    clean_name = name.replace(" ", "_").lower()
+    serial = hass.data[DOMAIN_DATA][name].serial_number
+    source = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{serial}-sensor-power_value"
+    )
+    if source is None:
+        # On first setup Core has not registered this batch of sensors yet.
+        source = f"sensor.{slugify(f'{name} Power')}"
     try:
-        conf_name: str = discovery_info[CONF_NAME]
-        clean_name = conf_name.replace(" ", "_").lower()
-        entities: list[WattBoxSensor | WattBoxIntegrationSensor] = []
-
-        resource: str
-        for resource in discovery_info[CONF_RESOURCES]:
-            if (sensor_type := resource.lower()) not in SENSOR_TYPES:
-                continue
-
-            try:
-                entities.append(WattBoxSensor(hass, conf_name, sensor_type))
-            except Exception as err:
-                _LOGGER.error("Failed to append WattBoxSensor: %s", err)
-                raise PlatformNotReady from err
-
-        # TODO: Add a setting for this, default to true?
-        # Add an IntegrationSensor, so end users don't have to manually configure it.
-        entities.append(
-            WattBoxIntegrationSensor(
-                hass=hass,
-                name=conf_name,
-                integration_method="trapezoidal",
-                sensor_name=f"{conf_name} Total Energy",
-                round_digits=2,
-                source_entity=f"sensor.{clean_name}_power",
-                unique_id=f"{clean_name}_total_energy",
-                unit_prefix="k",
-                unit_time=UnitOfTime.HOURS,
-                max_sub_interval=timedelta(minutes=5),
-            )
+        energy = WattBoxIntegrationSensor(
+            hass=hass,
+            name=name,
+            integration_method="trapezoidal",
+            sensor_name=f"{name} Total Energy",
+            round_digits=2,
+            source_entity=source,
+            unique_id=f"{clean_name}_total_energy",
+            unit_prefix="k",
+            unit_time=UnitOfTime.HOURS,
+            max_sub_interval=timedelta(minutes=5),
         )
-
-        async_add_entities(entities)
-    except Exception as err:
-        _LOGGER.error("Error setting up sensor platform: %s", err)
-        raise PlatformNotReady from err
+    except TypeError:
+        _LOGGER.exception(
+            "Could not construct %s Total Energy, keeping direct measurements", name
+        )
+    else:
+        entities.append(energy)
+    return entities
 
 
 class WattBoxSensor(WattBoxEntity, SensorEntity):
@@ -151,8 +131,14 @@ class WattBoxIntegrationSensor(IntegrationSensor):
         if max_sub_interval is None:
             max_sub_interval = timedelta(minutes=5)
 
-        # Initialize IntegrationSensor with all required parameters
-        super().__init__(  # type: ignore[call-arg]
+        # Pass only keywords supported by this Core. None keeps class inference.
+        compat: dict[str, Any] = {}
+        if "hass" in _INTEGRAL_PARAMETERS:
+            compat["hass"] = hass
+        if "device_class" in _INTEGRAL_PARAMETERS:
+            compat["device_class"] = None
+
+        super().__init__(
             integration_method=integration_method,
             name=sensor_name,
             round_digits=round_digits,
@@ -161,6 +147,7 @@ class WattBoxIntegrationSensor(IntegrationSensor):
             unit_prefix=unit_prefix,
             unit_time=unit_time,
             max_sub_interval=max_sub_interval,
+            **compat,
         )
 
         # Get the WattBox instance to create device info
